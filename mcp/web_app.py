@@ -5,7 +5,6 @@ import html
 import json
 import os
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import uvicorn
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -16,7 +15,9 @@ from starlette.staticfiles import StaticFiles
 
 from access import McpAccessMiddleware
 from app_logging import configure_logging, get_logger, is_dev_env
-from server import HOST, PORT, close_http_client, mcp, web_search
+from auth_routes import Auth, auth_disabled, is_auth_enabled
+from request_guard import RejectedRequest, read_json_object
+from server import CATEGORIES, HOST_PATTERN, TIME_RANGES, HOST, PORT, close_http_client, mcp, web_search
 
 FRIENDLY_INTERNAL_ERROR = "Błąd. Przepraszamy, wystąpił problem techniczny. Spróbuj ponownie za moment."
 UI_SECURITY_HEADERS = {
@@ -54,6 +55,46 @@ def _gateway_error_response(dev_mode: bool, detail: str) -> JSONResponse:
     return JSONResponse(payload, status_code=502)
 
 
+def validated_advanced(advanced) -> dict:
+    """Strict validation for browser UI; every violation raises ValueError."""
+    if advanced is None:
+        return {}
+    if not isinstance(advanced, dict):
+        raise ValueError("advanced must be an object")
+    lists = {"exclude": 10, "include": 10, "site": 5, "not_site": 5}
+    cleaned = {}
+    for key, limit in lists.items():
+        values = advanced.get(key, [])
+        if not isinstance(values, list) or len(values) > limit:
+            raise ValueError(f"advanced.{key} must be a list of at most {limit} items")
+        for value in values:
+            if not isinstance(value, str) or not value.strip() or len(value) > 100:
+                raise ValueError(f"advanced.{key} items must be non-empty strings of at most 100 characters")
+            if key in ("site", "not_site") and not HOST_PATTERN.fullmatch(value.strip()):
+                raise ValueError(f"advanced.{key} items must be host names")
+        cleaned[key] = [value.strip() for value in values]
+    phrase = advanced.get("phrase", "")
+    if not isinstance(phrase, str) or len(phrase) > 200:
+        raise ValueError("advanced.phrase must be a string of at most 200 characters")
+    cleaned["phrase"] = phrase
+    language = advanced.get("language", "")
+    if language and (not isinstance(language, str) or len(language) > 10):
+        raise ValueError("advanced.language must be a short language code")
+    cleaned["language"] = language
+    time_range = advanced.get("time_range", "")
+    if time_range and time_range not in TIME_RANGES:
+        raise ValueError("advanced.time_range must be day, week, month or year")
+    cleaned["time_range"] = time_range
+    categories = advanced.get("categories", [])
+    if not isinstance(categories, list) or len(categories) > 5:
+        raise ValueError("advanced.categories must be a list of at most 5 items")
+    for category in categories:
+        if category not in CATEGORIES:
+            raise ValueError("advanced.categories contains an unknown category")
+    cleaned["categories"] = categories
+    return cleaned
+
+
 def _wants_html_error(request: Request) -> bool:
     if request.url.path.startswith(("/api/", "/mcp")):
         return False
@@ -77,7 +118,9 @@ def _render_unhandled_error(request: Request, exc: Exception, dev_mode: bool):
     return JSONResponse(payload, status_code=500)
 
 
-def create_app(search_service=web_search, static_dir=None, allowed_hosts=None, mcp_auth=None, app_env=None):
+def create_app(search_service=web_search, static_dir=None, allowed_hosts=None, mcp_auth=None, app_env=None,
+               auth=None):
+    """`auth`: None reads AUTH_ENABLED from the environment, False disables accounts."""
     assets = Path(static_dir) if static_dir else Path(__file__).resolve().parent / "static"
     dev_mode = is_dev_env(app_env)
     logger = get_logger()
@@ -85,33 +128,19 @@ def create_app(search_service=web_search, static_dir=None, allowed_hosts=None, m
         host.strip() for host in (os.getenv("SEARCH_ALLOWED_HOSTS")
                                   or "127.0.0.1,localhost,mcp-search").split(",") if host.strip()
     ]
+    if auth is None:
+        auth = Auth.from_env(trusted_hosts) if is_auth_enabled() else False
+    auth = auth or None
+    auth_routes = auth.routes() if auth else [Route("/api/auth/me", auth_disabled, methods=["GET"])]
 
     async def search_endpoint(request: Request):
-        # Do not accept cross-origin form submissions or send provider errors to browsers.
-        if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
-            return _reject_search(logger, "JSON required", 415)
-        origin = request.headers.get("origin")
-        if origin:
-            origin_host = urlsplit(origin).hostname
-            is_same_origin = origin == f"{request.url.scheme}://{request.url.netloc}"
-            is_trusted = origin_host in trusted_hosts or origin_host == request.url.hostname
-            if not (is_same_origin or is_trusted):
-                return _reject_search(logger, "Origin not allowed", 403)
-            if request.headers.get("sec-fetch-site") == "cross-site" and not is_trusted:
-                return _reject_search(logger, "Origin not allowed", 403)
-        elif request.headers.get("sec-fetch-site") == "cross-site":
-            return _reject_search(logger, "Origin not allowed", 403)
-        body = bytearray()
-        async for chunk in request.stream():
-            body.extend(chunk)
-            if len(body) > 4096:
-                return _reject_search(logger, "Request too large", 413)
+        # Do not send provider errors to browsers.
         try:
-            payload = json.loads(body)
-        except (ValueError, UnicodeDecodeError):
-            return _reject_search(logger, "Invalid JSON", 400)
-        if not isinstance(payload, dict):
-            return _reject_search(logger, "Object required", 400)
+            payload = await read_json_object(request, trusted_hosts)
+        except RejectedRequest as error:
+            return _reject_search(logger, error.message, error.status_code)
+        if auth is not None and auth.current_user(request) is None:
+            return _reject_search(logger, "Login required", 401)
         query = payload.get("query")
         count = payload.get("max_results", 10)
         is_invalid_query = not isinstance(query, str) or not query.strip() or len(query) > 500
@@ -119,7 +148,11 @@ def create_app(search_service=web_search, static_dir=None, allowed_hosts=None, m
         if is_invalid_query or is_invalid_count:
             return _reject_search(logger, "Invalid search arguments", 400)
         try:
-            result = json.loads(await search_service(query.strip(), count))
+            advanced = validated_advanced(payload.get("advanced"))
+        except ValueError as error:
+            return _reject_search(logger, f"Invalid search arguments ({error})", 400)
+        try:
+            result = json.loads(await search_service(query.strip(), count, **advanced))
             if not is_valid_result(result):
                 raise ValueError("Invalid search result")
         except Exception as exc:
@@ -182,6 +215,7 @@ def create_app(search_service=web_search, static_dir=None, allowed_hosts=None, m
         Route("/", index),
         Route("/favicon.svg", favicon),
         Route("/api/search", search_endpoint, methods=["POST"]),
+        *auth_routes,
         Mount("/assets", app=StaticFiles(directory=assets / "assets", check_dir=False)),
     ]
     return app
