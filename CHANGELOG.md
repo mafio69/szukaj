@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Adres HTTPS w kliencie HTTP — 2026-12-17
+- `http/http-client.env.json`: środowisko `szukaj-dom` używa `https://szukaj.dom.virral.tech`. Stary `http://szukaj.dom` od 2026-12-15 tylko przekierowuje na HTTPS.
+
 ## [1.0.0] - 2026-10-24
 
 ### Weryfikacja MCP Streamable HTTP, testy PhpStorm i finalizacja wydania — 2026-10-24
