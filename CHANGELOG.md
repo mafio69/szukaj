@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Adres HTTPS w kliencie HTTP — 2026-12-17
+- `http/http-client.env.json`: środowisko `szukaj-dom` używa `https://szukaj.dom.virral.tech`. Stary `http://szukaj.dom` od 2026-12-15 tylko przekierowuje na HTTPS.
+
 ### Szukanie szczegółowe w UI i MCP — 2026-10-28
 - Panel „Szukanie szczegółowe" w `szukaj.dom` (ikona suwaków przy polu wyszukiwania): pola *Wyklucz słowa*, *Muszą wystąpić*, *Dokładna fraza*, *W witrynie*, *Poza witrynie* oraz selektory *Język*, *Czas* (dzień/tydzień/miesiąc/rok) i *Kategoria*; aktywne filtry widoczne jako zdejmowalne „chipy", `Escape` zamyka panel.
 - Interfejs buduje operatory (`-"słowo"`, `+"słowo"`, `"fraza"`, `site:`/`-site:`) za użytkownika — nie trzeba pamiętać składni ani cudzysłowów.
